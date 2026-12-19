@@ -129,6 +129,20 @@
       { "provider": "opencode-go", "model": "longcat-2.5-preview-free", "thinkingLevel": "medium" }
     ]
   },
+  "lowRestriction": {
+    "enabled": false,
+    "threshold": 2,
+    "minConfidence": 0.5,
+    "onUnavailable": "block",
+    "routes": {
+      "quick": [],
+      "standard": [],
+      "high": [],
+      "premium": [],
+      "xpremium": []
+    },
+    "kindModels": {}
+  },
   "confirm": {
     "tiers": ["xpremium"],
     "timeoutMs": 10000,

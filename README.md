@@ -549,6 +549,57 @@ Otherwise the `xpremium` chain is never tried, not even as a fallback when
 `premium` is unavailable. `kindMinimumTier: "xpremium"` is treated as `premium`.
 A kind specialist with `minTier: "xpremium"` only serves promoted turns.
 
+## Low-restriction routing
+
+The router can optionally add a fifth Jev judgment for whether an ordinary hosted
+model is likely to refuse or substantially restrict a prompt. This is disabled
+by default and has no built-in models.
+
+```json
+{
+  "lowRestriction": {
+    "enabled": true,
+    "threshold": 2,
+    "minConfidence": 0.5,
+    "onUnavailable": "block",
+    "routes": {
+      "quick": [],
+      "standard": [
+        { "provider": "openrouter", "model": "your-selected-model" }
+      ],
+      "high": [
+        { "provider": "openrouter", "model": "your-selected-strong-model" }
+      ],
+      "premium": [],
+      "xpremium": []
+    },
+    "kindModels": {}
+  }
+}
+```
+
+`threshold` is a 0..3 refusal-risk score and `minConfidence` is a 0..1 confidence
+floor. At or above both values, the router uses only `lowRestriction.kindModels`
+and `lowRestriction.routes` for that turn. The low-restriction chains never
+inherit normal routes or the free pool.
+
+Set `onUnavailable` to `block` to keep the prompt from being sent when no eligible
+low-restriction candidate exists. Set it to `normal` to explicitly warn and use
+the normal routing chains instead. Budget, tier ceilings, deadlines, quota,
+rate-limit parking, cache guards, and confirmations still apply.
+
+The judgment considers likely policy refusals such as explicit NSFW material,
+exploit or malware development, weapons or physical harm, illegal activity,
+controlled substances, self-harm, graphic violence, hate or harassment, and
+safeguard evasion. It is calibrated for provider-routing intent, not as a
+claim that a request is safe or permissible. Defensive, educational, historical,
+neutral analytical, and transformation requests are treated differently from
+newly created restricted or actionable material.
+
+Whether a model is in `lowRestriction.routes` is a user decision; the router does
+not infer that status from model names or rankings and does not guarantee that
+any model is truly uncensored or policy-free.
+
 ## Tier ceiling
 
 `maxTier` is a hard ceiling. Nothing above it can become a candidate: not the

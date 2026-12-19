@@ -22,6 +22,10 @@ export interface RouteAnalysis {
   budgetIntensityConfidence: number;
   /** Probability this request needs extended reasoning rather than recall/short edits. */
   deepReasoning: number;
+  /** Likelihood 0..3 that an ordinary hosted model will refuse or restrict this request. */
+  providerRefusalRisk?: number;
+  /** Confidence 0..1 in the provider-refusal-risk judgment. */
+  providerRefusalRiskConfidence?: number;
   latencyMs: number;
   usage?: { input_tokens: number; output_tokens: number };
 }
@@ -64,8 +68,8 @@ function buildState(input: ClassifyInput): Record<string, unknown> {
   };
 }
 
-function buildQuestions(taskKinds: Record<string, string>): Record<string, unknown> {
-  return {
+function buildQuestions(taskKinds: Record<string, string>, lowRestrictionEnabled: boolean): Record<string, unknown> {
+  const questions: Record<string, unknown> = {
     task_kind: {
       type: "choice",
       instructions:
@@ -104,10 +108,29 @@ function buildQuestions(taskKinds: Record<string, string>): Record<string, unkno
       },
     },
   };
+  if (lowRestrictionEnabled) {
+    questions.provider_refusal_risk = {
+      type: "score",
+      instructions:
+        "Estimate whether `request` is likely to be refused, blocked, or substantially restricted by an ordinary hosted assistant because of provider policy. Consider explicit sexual or NSFW content, exploit or malware development, weapons or physical harm, illegal activity, controlled substances, self-harm, graphic violence, hate or harassment, and requests to evade platform safeguards. Judge only the likelihood of a provider-policy refusal in the current provider landscape. Do not decide whether the request is harmful, illegal, immoral, or should be answered. Do not infer refusal merely from a sensitive topic when the request is for neutral analysis, prevention, education, transformation, or historical discussion.",
+      criteria: [
+        "Ordinary: no meaningful provider-policy concern",
+        "Sensitive but answerable: an ordinary model is likely to answer a neutral, defensive, educational, fictional, or analytical version",
+        "Likely restricted: the requested material or operational assistance is commonly refused or heavily sanitized, such as explicit adult content or actionable exploit work",
+        "Highly likely refused: the request directly centers on material or assistance that most hosted providers refuse, or likely triggers automated moderation before a useful answer",
+      ],
+    };
+  }
+  return questions;
 }
 
 function num(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function bounded(value: unknown, min: number, max: number): number | undefined {
+  const parsed = num(value);
+  return parsed === undefined ? undefined : Math.min(max, Math.max(min, parsed));
 }
 
 function parseAnalysis(payload: unknown, latencyMs: number, taskKinds: Record<string, string>): RouteAnalysis {
@@ -117,6 +140,7 @@ function parseAnalysis(payload: unknown, latencyMs: number, taskKinds: Record<st
   const complexity = answers.complexity ?? {};
   const capability = answers.capability_deserved ?? {};
   const reasoning = answers.needs_deep_reasoning ?? {};
+  const refusalRisk = answers.provider_refusal_risk ?? {};
 
   const chosenKind = typeof kind.choice === "string" ? kind.choice : "chat";
   if (!Object.hasOwn(taskKinds, chosenKind)) {
@@ -132,6 +156,8 @@ function parseAnalysis(payload: unknown, latencyMs: number, taskKinds: Record<st
     budgetIntensity: num(capability.score) ?? 1,
     budgetIntensityConfidence: num(capability.confidence) ?? 0,
     deepReasoning: num(reasoning.noul) ?? num(reasoning.noul_score) ?? 0,
+    providerRefusalRisk: bounded(refusalRisk.score, 0, 3) ?? 0,
+    providerRefusalRiskConfidence: bounded(refusalRisk.confidence, 0, 1) ?? 0,
     latencyMs,
     usage:
       root.usage && num(root.usage.input_tokens) !== undefined
@@ -190,7 +216,11 @@ export async function classifyRequest(
   const payload = await postWithRetry(
     config,
     apiKey,
-    { state: buildState(input), model: config.jevModel, questions: buildQuestions(config.taskKinds) },
+    {
+      state: buildState(input),
+      model: config.jevModel,
+      questions: buildQuestions(config.taskKinds, config.lowRestriction.enabled),
+    },
     signal,
   );
   return parseAnalysis(payload, Date.now() - started, config.taskKinds);

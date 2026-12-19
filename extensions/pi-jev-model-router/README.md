@@ -133,6 +133,43 @@ is `~/.pi/agent/pi-jev-model-router.generated.json`, written by
 }
 ```
 
+### Low-restriction routing
+
+An opt-in fifth Jev judgment can route refusal-prone prompts to explicitly
+configured models:
+
+```json
+{
+  "lowRestriction": {
+    "enabled": true,
+    "threshold": 2,
+    "minConfidence": 0.5,
+    "onUnavailable": "block",
+    "routes": {
+      "quick": [],
+      "standard": [
+        { "provider": "openrouter", "model": "your-selected-model" }
+      ],
+      "high": [],
+      "premium": [],
+      "xpremium": []
+    },
+    "kindModels": {}
+  }
+}
+```
+
+Low-restriction routing considers likely policy refusals for topics such as
+NSFW content, exploit or malware development, weapons, physical harm, illegal
+activity, controlled substances, self-harm, graphic violence, hate or
+harassment, and safeguard evasion. It judges provider-refusal likelihood, not
+whether the request is permissible or safe.
+
+The profile is disabled and has no built-in model entries. `onUnavailable:
+"block"` prevents submission if no eligible profile model exists;
+`onUnavailable: "normal"` explicitly falls back to ordinary routes. Existing
+budget, quota, cache, ceiling, deadline, and recovery rules still apply.
+
 ### Two axes of routing
 
 1. **Tier** (`quick` → `standard` → `high` → `premium`, plus opt-in `xpremium`) is the *capability axis*. Each

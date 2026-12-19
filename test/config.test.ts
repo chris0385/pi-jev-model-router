@@ -158,6 +158,64 @@ describe("loadConfig", () => {
     expect(config.cache).toEqual({ ...DEFAULT_CONFIG.cache, deadband: 0.5 });
   });
 
+  test("low-restriction routing is disabled by default and validates opt-in overrides", () => {
+    expect(loadConfig(cwd).lowRestriction).toEqual({
+      enabled: false,
+      threshold: 2,
+      minConfidence: 0.5,
+      onUnavailable: "block",
+      routes: { quick: [], standard: [], high: [], premium: [], xpremium: [] },
+      kindModels: {},
+    });
+    writeProject({
+      lowRestriction: {
+        enabled: true,
+        threshold: 2.5,
+        minConfidence: 0.7,
+        onUnavailable: "normal",
+        routes: { standard: [modelA], premium: [] },
+        kindModels: { write: [modelB] },
+      },
+    });
+    expect(loadConfig(cwd).lowRestriction).toEqual({
+      enabled: true,
+      threshold: 2.5,
+      minConfidence: 0.7,
+      onUnavailable: "normal",
+      routes: { quick: [], standard: [modelA], high: [], premium: [], xpremium: [] },
+      kindModels: { write: [modelB] },
+    });
+  });
+
+  test("low-restriction invalid values keep their previous valid settings", () => {
+    writeGlobal({
+      lowRestriction: {
+        enabled: true,
+        threshold: 2,
+        minConfidence: 0.6,
+        onUnavailable: "normal",
+        routes: { standard: [modelA] },
+      },
+    });
+    writeProject({
+      lowRestriction: {
+        enabled: "yes",
+        threshold: 4,
+        minConfidence: -0.1,
+        onUnavailable: "other",
+        routes: { premium: [{ provider: "testprov" }] },
+      },
+    });
+    expect(loadConfig(cwd).lowRestriction).toEqual({
+      enabled: true,
+      threshold: 2,
+      minConfidence: 0.6,
+      onUnavailable: "normal",
+      routes: { quick: [], standard: [modelA], high: [], premium: [], xpremium: [] },
+      kindModels: {},
+    });
+  });
+
   test("recovery is disabled by default and partial overrides preserve prior valid fields", () => {
     expect(loadConfig(cwd).recovery).toEqual({ enabled: false, parkMs: 3600000 });
     writeGlobal({ recovery: { enabled: true, parkMs: 2000 } });

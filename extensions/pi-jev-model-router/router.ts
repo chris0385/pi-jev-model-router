@@ -86,6 +86,10 @@ export interface Decision {
   desiredTier: Tier;
   /** Tier actually used after budget and availability. */
   tier: Tier;
+  /** Whether this turn used normal or opt-in low-restriction routes. */
+  routingProfile: "normal" | "low-restriction";
+  /** True when the active model is compatible with the selected profile. */
+  profileCompatible?: boolean;
   target: RouteTarget;
   model?: AvailableModel;
   tierIndex: number;
@@ -152,8 +156,17 @@ export function firstAvailable(
 
 /** Kind specialists eligible at a tier, in the order `decide()` tries them. */
 export function kindCandidates(config: JevRouterConfig, kind: string, index: number): RouteTarget[] {
+  return kindCandidatesFrom(config, config.kindModels, kind, index);
+}
+
+export function kindCandidatesFrom(
+  config: JevRouterConfig,
+  kindModels: Record<string, RouteTarget[]>,
+  kind: string,
+  index: number,
+): RouteTarget[] {
   const limit = Math.min(index, maxTierIndex(config));
-  return (config.kindModels[kind] ?? [])
+  return (kindModels[kind] ?? [])
     .filter((target) => tierIndex(target.minTier) <= limit)
     .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0) || tierIndex(b.minTier) - tierIndex(a.minTier));
 }
@@ -241,6 +254,44 @@ export function targetForModel(config: JevRouterConfig, model: AvailableModel): 
   return { provider: model.provider, model: model.id };
 }
 
+export function usesLowRestrictionProfile(
+  analysis: RouteAnalysis,
+  config: JevRouterConfig,
+): boolean {
+  const low = config.lowRestriction;
+  const risk = typeof analysis.providerRefusalRisk === "number"
+    ? analysis.providerRefusalRisk
+    : 0;
+  const confidence = typeof analysis.providerRefusalRiskConfidence === "number"
+    ? analysis.providerRefusalRiskConfidence
+    : 0;
+  return low.enabled && risk >= low.threshold && confidence >= low.minConfidence;
+}
+
+export function lowRestrictionTargetForModel(
+  config: JevRouterConfig,
+  model: AvailableModel,
+): RouteTarget | undefined {
+  const chains = [
+    ...Object.values(config.lowRestriction.kindModels),
+    ...Object.values(config.lowRestriction.routes),
+  ];
+  for (const chain of chains) {
+    const target = chain.find((entry) =>
+      entry.provider === model.provider && entry.model === model.id,
+    );
+    if (target) return target;
+  }
+  return undefined;
+}
+
+export function lowRestrictionCompatible(
+  config: JevRouterConfig,
+  model: AvailableModel | undefined,
+): boolean {
+  return model !== undefined && lowRestrictionTargetForModel(config, model) !== undefined;
+}
+
 /**
  * Compose the Jev judgments into a tier, then apply affordability and availability.
  *
@@ -289,9 +340,33 @@ export function decide(
     lowConfidenceFallback = true;
   }
 
+  const lowProfile = usesLowRestrictionProfile(analysis, config);
+  if (
+    config.lowRestriction.enabled &&
+    (analysis.providerRefusalRisk ?? 0) >= config.lowRestriction.threshold &&
+    (analysis.providerRefusalRiskConfidence ?? 0) < config.lowRestriction.minConfidence
+  ) {
+    notes.push(
+      `low-restriction risk ${analysis.providerRefusalRisk?.toFixed(2) ?? "0.00"}/3 ` +
+      `below confidence floor ${config.lowRestriction.minConfidence.toFixed(2)} → normal`,
+    );
+  }
+  if (
+    lowProfile &&
+    analysis.providerRefusalRisk !== undefined &&
+    analysis.providerRefusalRiskConfidence !== undefined
+  ) {
+    notes.push(
+      `low-restriction profile · refusal risk ${analysis.providerRefusalRisk.toFixed(2)}/3 · confidence ${analysis.providerRefusalRiskConfidence.toFixed(2)}`,
+    );
+  }
+
+  const activeXpremiumRoutes = lowProfile
+    ? config.lowRestriction.routes.xpremium
+    : config.routes.xpremium;
   const xpremiumEligible =
     ceiling > PREMIUM &&
-    config.routes.xpremium.length > 0 &&
+    activeXpremiumRoutes.length > 0 &&
     demandReachesPremium &&
     analysis.kindConfidence > 0 &&
     analysis.kindConfidence >= config.confidenceThreshold;
@@ -337,30 +412,44 @@ export function decide(
 
   // Candidate order: the free pool (when `prefer`), then kind specialists for the
   // chosen tier, then the tier chain, then neighbouring tiers (nearest first) so an
-  // unavailable model never blocks routing. Specialists are ranked by `priority` (higher
-  // first), then by how close their `minTier` is to the chosen tier, so a cheap specialist
-  // does not win a premium-quality turn unless you rank it up.
-  // The free pool is config, not a tier, so it never displaces the judgment: when
-  // `fallback-only` it is appended after every tier chain instead.
+  // unavailable model never blocks routing. Low-restriction turns use only their
+  // separate route/kind chains and never leak into normal specialist or free-pool routes.
   const freePool = config.free.enabled
     ? config.free.pool.filter((t) => options.models.some((m) => m.provider === t.provider && m.id === t.model))
     : [];
-  const kindChain = kindCandidates(config, analysis.kind, index);
-  const chains = [
-    ...(config.free.policy === "prefer" ? [{ targets: freePool, source: "pool" as const }] : []),
-    { targets: kindChain, source: "kind" as const },
-    { targets: config.routes[TIERS[index]], source: index },
-  ];
-  for (let offset = 1; offset < tierCount; offset += 1) {
-    const lower = index - offset;
-    const higher = index + offset;
-    if (lower >= 0) chains.push({ targets: config.routes[TIERS[lower]], source: lower });
-    if (higher < tierCount) chains.push({ targets: config.routes[TIERS[higher]], source: higher });
+
+  let routingProfile: "normal" | "low-restriction" = lowProfile ? "low-restriction" : "normal";
+  let chains: Array<{ targets: RouteTarget[]; source: number | "kind" | "pool" }>;
+  if (lowProfile) {
+    const kindChain = kindCandidatesFrom(config, config.lowRestriction.kindModels, analysis.kind, index);
+    chains = [
+      { targets: kindChain, source: "kind" },
+      { targets: config.lowRestriction.routes[TIERS[index]], source: index },
+    ];
+    for (let offset = 1; offset < tierCount; offset += 1) {
+      const lower = index - offset;
+      const higher = index + offset;
+      if (lower >= 0) chains.push({ targets: config.lowRestriction.routes[TIERS[lower]], source: lower });
+      if (higher < tierCount) chains.push({ targets: config.lowRestriction.routes[TIERS[higher]], source: higher });
+    }
+  } else {
+    const kindChain = kindCandidates(config, analysis.kind, index);
+    chains = [
+      ...(config.free.policy === "prefer" ? [{ targets: freePool, source: "pool" as const }] : []),
+      { targets: kindChain, source: "kind" as const },
+      { targets: config.routes[TIERS[index]], source: index },
+    ];
+    for (let offset = 1; offset < tierCount; offset += 1) {
+      const lower = index - offset;
+      const higher = index + offset;
+      if (lower >= 0) chains.push({ targets: config.routes[TIERS[lower]], source: lower });
+      if (higher < tierCount) chains.push({ targets: config.routes[TIERS[higher]], source: higher });
+    }
+    if (config.free.policy === "fallback-only") chains.push({ targets: freePool, source: "pool" });
   }
-  if (config.free.policy === "fallback-only") chains.push({ targets: freePool, source: "pool" });
 
   let available: { target: RouteTarget; model: AvailableModel } | undefined;
-  let source: (typeof chains)[number]["source"] = index;
+  let source: number | "kind" | "pool" = index;
   for (const chain of chains) {
     available = firstAvailable(options.models, chain.targets, options.eligibility, notes);
     if (available) {
@@ -368,11 +457,48 @@ export function decide(
       break;
     }
   }
+
+  if (!available && lowProfile) {
+    if (config.lowRestriction.onUnavailable === "block") {
+      notes.push("low-restriction profile unavailable (onUnavailable=block): no eligible low-restriction model");
+      return undefined;
+    }
+    notes.push("low-restriction profile unavailable → normal fallback");
+    routingProfile = "normal";
+    const kindChain = kindCandidates(config, analysis.kind, index);
+    chains = [
+      ...(config.free.policy === "prefer" ? [{ targets: freePool, source: "pool" as const }] : []),
+      { targets: kindChain, source: "kind" as const },
+      { targets: config.routes[TIERS[index]], source: index },
+    ];
+    for (let offset = 1; offset < tierCount; offset += 1) {
+      const lower = index - offset;
+      const higher = index + offset;
+      if (lower >= 0) chains.push({ targets: config.routes[TIERS[lower]], source: lower });
+      if (higher < tierCount) chains.push({ targets: config.routes[TIERS[higher]], source: higher });
+    }
+    if (config.free.policy === "fallback-only") chains.push({ targets: freePool, source: "pool" });
+    for (const chain of chains) {
+      available = firstAvailable(options.models, chain.targets, options.eligibility, notes);
+      if (available) {
+        source = chain.source;
+        break;
+      }
+    }
+  }
   if (!available) return undefined;
 
   const currentIndex = options.current?.index;
   const currentModel = options.current?.model;
-  const currentTarget = currentModel ? options.current?.target ?? targetForModel(config, currentModel) : undefined;
+  const profileCompatible =
+    routingProfile !== "low-restriction" ||
+    lowRestrictionCompatible(config, currentModel);
+  const currentTarget = currentModel
+    ? options.current?.target ??
+      (routingProfile === "low-restriction"
+        ? lowRestrictionTargetForModel(config, currentModel)
+        : targetForModel(config, currentModel))
+    : undefined;
   const currentEligible = !currentModel || !currentTarget || eligibleTarget(currentTarget, currentModel, options.eligibility, notes);
   // A current model above the ceiling is on its way out, so never hold it for the
   // cache; the downgrade is the point of the ceiling.
@@ -393,6 +519,7 @@ export function decide(
   // clears the current band, or a same-tier specialist swap that is cheap enough.
   if (
     config.cache.aware &&
+    profileCompatible &&
     currentEligible &&
     currentIndex !== undefined &&
     currentModel &&
@@ -426,6 +553,8 @@ export function decide(
       return {
         desiredTier: TIERS[desiredIndex],
         tier: TIERS[currentIndex],
+        routingProfile,
+        profileCompatible,
         target: currentTarget!,
         model: currentModel,
         tierIndex: currentIndex,
@@ -454,6 +583,10 @@ export function decide(
   return {
     desiredTier: TIERS[desiredIndex],
     tier: TIERS[index],
+    routingProfile,
+    profileCompatible: routingProfile !== "low-restriction"
+      ? true
+      : lowRestrictionCompatible(config, available.model),
     target: available.target,
     model: available.model,
     tierIndex: index,

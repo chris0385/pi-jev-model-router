@@ -43,6 +43,7 @@ import {
   describeDecision,
   firstAvailable,
   kindCandidates,
+  kindCandidatesFrom,
   maxTierIndex,
   tierIndex,
   tierForModel,
@@ -79,6 +80,9 @@ interface DecisionEntry {
   action: "switched" | "kept" | "notified" | "skipped" | "rerouted";
   tier: string;
   model: string;
+  routingProfile: "normal" | "low-restriction";
+  providerRefusalRisk?: number;
+  providerRefusalRiskConfidence?: number;
   kind: string;
   kindConfidence: number;
   complexity: number;
@@ -152,6 +156,9 @@ function appendDecisionEntry(
       action,
       tier: decision.tier,
       model,
+      routingProfile: decision.routingProfile,
+      providerRefusalRisk: analysis.providerRefusalRisk,
+      providerRefusalRiskConfidence: analysis.providerRefusalRiskConfidence,
       kind: analysis.kind,
       kindConfidence: analysis.kindConfidence,
       complexity: analysis.complexity,
@@ -174,7 +181,13 @@ const SKIP_REASONS: Record<string, string> = {
 };
 
 /** Log prompts that were intentionally not routed, so the behaviour is never invisible. */
-function appendSkipEntry(skipReason: string, ctx: ExtensionContext, runtime: Runtime, blocked = false): void {
+function appendSkipEntry(
+  skipReason: string,
+  ctx: ExtensionContext,
+  runtime: Runtime,
+  blocked = false,
+  routingProfile: "normal" | "low-restriction" = "normal",
+): void {
   if (skipReason === "empty" || skipReason === "slash command") return;
   const model = currentModelKey(ctx) ?? "unknown";
   appendEntry(
@@ -182,6 +195,7 @@ function appendSkipEntry(skipReason: string, ctx: ExtensionContext, runtime: Run
       action: "skipped",
       tier: runtime.appliedTierIndex === undefined ? "current" : TIERS[runtime.appliedTierIndex],
       model,
+      routingProfile,
       kind: skipReason,
       kindConfidence: 0,
       complexity: 0,
@@ -401,6 +415,10 @@ const BLOCK_QUOTA = "current model is quota-ineligible. Choose another model or 
 
 /** A failed or declined switch must not submit on an ineligible current model. */
 function submissionBlocked(ctx: ExtensionContext, runtime: Runtime, notes: string[]): boolean {
+  if (notes.some((note) => note.includes("low-restriction profile unavailable (onUnavailable=block)"))) {
+    notify(ctx, "jev-router: prompt not sent; no eligible low-restriction model is available.", "warning");
+    return true;
+  }
   if (aboveTierCeiling(currentModelKey(ctx), runtime.config)) {
     notify(ctx, `jev-router: prompt not sent; current model is above the tier ceiling (${runtime.config.maxTier}). Choose another model.`, "warning");
     return true;
@@ -478,6 +496,11 @@ function decisionModelKey(decision: Decision): string {
   const provider = decision.model ? decision.model.provider : decision.target.provider;
   const model = decision.model ? decision.model.id : decision.target.model;
   return `${provider}/${model}`;
+}
+
+function profileSubmissionBlocked(decision: Decision): boolean {
+  return decision.routingProfile === "low-restriction" &&
+    decision.profileCompatible === false;
 }
 
 /**
@@ -566,6 +589,7 @@ async function applyDecision(
   const keepCurrent =
     decision.held === true ||
     (runtime.config.stickiness &&
+      decision.profileCompatible !== false &&
       targetKey !== undefined &&
       currentKey === targetKey &&
       // A ceiling can make the current model unreachable; do not keep it.
@@ -589,14 +613,20 @@ async function applyDecision(
   if (runtime.config.mode === "notify") {
     notify(ctx, `${headline}\n${detail}`, "info");
     appendDecisionEntry(analysis, decision, "notified", runtime);
-    return { action: "notified", message: `${headline} (notify only)`, blocked: submissionBlocked(ctx, runtime, decision.notes) };
+    const blocked = profileSubmissionBlocked(decision) ||
+      submissionBlocked(ctx, runtime, decision.notes);
+    if (blocked && decision.routingProfile === "low-restriction") {
+      notify(ctx, "jev-router: prompt not sent; current model is outside the low-restriction profile.", "warning");
+    }
+    return { action: "notified", message: `${headline} (notify only)`, blocked };
   }
 
   // An expensive-tier approval gate, independent of `mode`. It runs before the
   // `confirm` select so a guarded tier asks once, not twice.
   const guard = await guardTierSwitch(decision, ctx, runtime, options);
   if (guard?.keep) {
-    const blocked = submissionBlocked(ctx, runtime, decision.notes);
+    const blocked = profileSubmissionBlocked(decision) ||
+      submissionBlocked(ctx, runtime, decision.notes);
     if (!blocked && decision.notes.length) notify(ctx, decision.notes.join("\n"), "warning");
     appendDecisionEntry(analysis, decision, "skipped", runtime);
     return { action: "skipped", message: "kept current model", blocked };
@@ -626,7 +656,8 @@ async function applyDecision(
     options_.push(`Keep ${currentModelKey(ctx) ?? "current model"}`);
     const choice = await ctx.ui.select(`Jev suggests ${decision.tier}\n${detail}`, options_);
     if (!choice || choice.startsWith("Keep")) {
-      const blocked = submissionBlocked(ctx, runtime, decision.notes);
+      const blocked = profileSubmissionBlocked(decision) ||
+        submissionBlocked(ctx, runtime, decision.notes);
       if (!blocked && decision.notes.some((note) => note.includes("codex"))) notify(ctx, decision.notes.join("\n"), "warning");
       appendDecisionEntry(analysis, decision, "skipped", runtime);
       return { action: "skipped", message: "kept current model", blocked };
@@ -645,7 +676,11 @@ async function applyDecision(
       : undefined;
   if (!model) {
     appendDecisionEntry(analysis, decision, "skipped", runtime);
-    return { action: "skipped", message: `${headline} — model not available in this build`, blocked: submissionBlocked(ctx, runtime, decision.notes) };
+    return {
+      action: "skipped",
+      message: `${headline} — model not available in this build`,
+      blocked: profileSubmissionBlocked(decision) || submissionBlocked(ctx, runtime, decision.notes),
+    };
   }
 
   if (!eligibleTarget(decision.target, model, eligibilityFor(runtime), decision.notes)) {
@@ -662,7 +697,11 @@ async function applyDecision(
   const ok = await switchModel(model);
   if (!ok) {
     appendDecisionEntry(analysis, decision, "skipped", runtime);
-    return { action: "skipped", message: `${headline} — no auth configured for provider`, blocked: submissionBlocked(ctx, runtime, decision.notes) };
+    return {
+      action: "skipped",
+      message: `${headline} — no auth configured for provider`,
+      blocked: profileSubmissionBlocked(decision) || submissionBlocked(ctx, runtime, decision.notes),
+    };
   }
 
   if (previous && previous !== `${model.provider}/${model.id}`) runtime.previousModelKey = previous;
@@ -706,14 +745,23 @@ function formatAnalysis(analysis: RouteAnalysis): string {
     .sort((a, b) => b[1] - a[1])
     .map(([kind, p]) => `${kind} ${(p * 100).toFixed(0)}%`)
     .join(", ");
-  return [
+  const lines = [
     `kind: ${analysis.kind} (confidence ${analysis.kindConfidence.toFixed(2)})`,
     `      ${probs}`,
     `complexity: ${analysis.complexity.toFixed(2)}/3 (conf ${analysis.complexityConfidence.toFixed(2)})`,
     `capability deserved: ${analysis.budgetIntensity.toFixed(2)}/3 (conf ${analysis.budgetIntensityConfidence.toFixed(2)})`,
     `deep reasoning: ${(analysis.deepReasoning * 100).toFixed(0)}%`,
+  ];
+  if (analysis.providerRefusalRisk !== undefined || analysis.providerRefusalRiskConfidence !== undefined) {
+    lines.push(
+      `provider refusal risk: ${(analysis.providerRefusalRisk ?? 0).toFixed(2)}/3 ` +
+      `(conf ${(analysis.providerRefusalRiskConfidence ?? 0).toFixed(2)})`,
+    );
+  }
+  lines.push(
     `jev latency: ${analysis.latencyMs}ms`,
-  ].join("\n");
+  );
+  return lines.join("\n");
 }
 
 export default async function jevRouterExtension(pi: ExtensionAPI): Promise<void> {
@@ -740,6 +788,7 @@ export default async function jevRouterExtension(pi: ExtensionAPI): Promise<void
       title = data.skipReason
         ? "jev-router · not routed"
         : `jev-router ${actionGlyph(data.action)} ${data.tier}  ${data.model}`;
+      if (data.routingProfile === "low-restriction") title += " · low-restriction";
       rows.push(data.reason);
       if (data.skipReason) {
         rows.push(data.blocked ? "prompt not sent" : `using ${data.model}`);
@@ -752,6 +801,12 @@ export default async function jevRouterExtension(pi: ExtensionAPI): Promise<void
             `deep reasoning ${(data.deepReasoning * 100).toFixed(0)}% · demand ${data.demand.toFixed(2)}` +
             (data.pressure > 0 ? ` · budget ${(data.pressure * 100).toFixed(0)}% of cap` : ""),
           );
+          if (data.providerRefusalRisk !== undefined) {
+            rows.push(
+              `provider refusal risk ${data.providerRefusalRisk.toFixed(2)}/3 ` +
+              `(conf ${(data.providerRefusalRiskConfidence ?? 0).toFixed(2)})`,
+            );
+          }
         }
       }
     }
@@ -927,16 +982,27 @@ export default async function jevRouterExtension(pi: ExtensionAPI): Promise<void
   state.attempted.add(failedKey);
   const ceiling = state.decision.tierIndex;
   const available = toAvailable(ctx).filter((model) => !state.attempted.has(`${model.provider}/${model.id}`));
-  const free = runtime.config.free.enabled ? runtime.config.free.pool.filter((target) =>
-   available.some((model) => model.provider === target.provider && model.id === target.model)) : [];
-  const chains = [
-   ...(runtime.config.free.policy === "prefer" ? [{ tier: 0, targets: free }] : []),
-   { tier: ceiling, targets: kindCandidates(runtime.config, state.analysis.kind, ceiling) },
-   ...Array.from({ length: ceiling + 1 }, (_, offset) => ({
-    tier: ceiling - offset, targets: runtime.config.routes[TIERS[ceiling - offset]],
-   })),
-   ...(runtime.config.free.policy === "fallback-only" ? [{ tier: 0, targets: free }] : []),
-  ];
+  let chains: Array<{ tier: number; targets: RouteTarget[] }>;
+  if (state.decision.routingProfile === "low-restriction") {
+   chains = [
+    { tier: ceiling, targets: kindCandidatesFrom(runtime.config, runtime.config.lowRestriction.kindModels, state.analysis.kind, ceiling) },
+    ...Array.from({ length: ceiling + 1 }, (_, offset) => ({
+     tier: ceiling - offset,
+     targets: runtime.config.lowRestriction.routes[TIERS[ceiling - offset]],
+    })),
+   ];
+  } else {
+   const free = runtime.config.free.enabled ? runtime.config.free.pool.filter((target) =>
+    available.some((model) => model.provider === target.provider && model.id === target.model)) : [];
+   chains = [
+    ...(runtime.config.free.policy === "prefer" ? [{ tier: 0, targets: free }] : []),
+    { tier: ceiling, targets: kindCandidates(runtime.config, state.analysis.kind, ceiling) },
+    ...Array.from({ length: ceiling + 1 }, (_, offset) => ({
+     tier: ceiling - offset, targets: runtime.config.routes[TIERS[ceiling - offset]],
+    })),
+    ...(runtime.config.free.policy === "fallback-only" ? [{ tier: 0, targets: free }] : []),
+   ];
+  }
   const reason = rateLimited ? `${failedKey} rate-limited; rerouting` : `recovering unavailable model ${failedKey}`;
   for (const chain of chains) {
    const pick = firstAvailable(available, chain.targets, eligibilityFor(runtime));
@@ -1010,7 +1076,15 @@ export default async function jevRouterExtension(pi: ExtensionAPI): Promise<void
       runtime.lastAnalysis = analysis;
       if (!decision) {
         const blocked = submissionBlocked(ctx, runtime, runtime.routeNotes);
-        appendSkipEntry("no route available", ctx, runtime, blocked);
+        appendSkipEntry(
+          "no route available",
+          ctx,
+          runtime,
+          blocked,
+          runtime.routeNotes.some((note) => note.includes("low-restriction profile unavailable"))
+            ? "low-restriction"
+            : "normal",
+        );
         if (runtime.routeNotes.length) notify(ctx, `jev-router: no eligible route\n${runtime.routeNotes.join("\n")}`, "warning");
         statusLine(ctx, runtime);
         return { action: blocked ? "handled" : "continue" };
@@ -1208,6 +1282,9 @@ export default async function jevRouterExtension(pi: ExtensionAPI): Promise<void
             `spend today: ${formatUsd(spend.today)}${spend.dailyCap ? ` / ${formatUsd(spend.dailyCap)}` : ""}`,
             `spend month: ${formatUsd(spend.month)}${spend.monthlyCap ? ` / ${formatUsd(spend.monthlyCap)}` : ""}`,
             `budget pressure: ${spend.pressure > 0 ? `${(spend.pressure * 100).toFixed(0)}%` : "no caps set"}`,
+            `low restriction: ${runtime.config.lowRestriction.enabled
+              ? `on (threshold ${runtime.config.lowRestriction.threshold}, conf ${runtime.config.lowRestriction.minConfidence}, unavailable ${runtime.config.lowRestriction.onUnavailable})`
+              : "off"}`,
       quotaSummary({
        config: runtime.config.quota["openai-codex"],
        snapshot: runtime.quota?.snapshot,
@@ -1279,7 +1356,7 @@ export default async function jevRouterExtension(pi: ExtensionAPI): Promise<void
     name: "jev_route",
     label: "Jev Route",
     description:
-      "Ask TypeSafe Jev what kind of work a request is and which model tier it deserves. Returns typed judgments (task kind, complexity, capability deserved, deep-reasoning need) plus a recommended model from the configured tiers. Use when deciding how much model to spend on a subtask.",
+      "Ask TypeSafe Jev what kind of work a request is, which model tier it deserves, and whether it is likely to require an opt-in low-restriction model. Returns typed judgments (task kind, complexity, capability deserved, deep-reasoning need, provider-refusal risk) plus a recommended model from the configured profile. Use when deciding how much model to spend on a subtask.",
     promptSnippet: "Classify a request with TypeSafe Jev and get a recommended model tier",
     parameters: Type.Object({
       request: Type.String({ description: "The request or task text to classify" }),

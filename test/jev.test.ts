@@ -22,6 +22,7 @@ const answers = {
   complexity: { score: 2.4, confidence: 0.7 },
   capability_deserved: { score: 1.6, confidence: 0.6 },
   needs_deep_reasoning: { noul: 0.9 },
+  provider_refusal_risk: { score: 2.4, confidence: 0.8 },
 };
 
 type Call = { url: string; init: RequestInit };
@@ -73,6 +74,18 @@ describe("classifyRequest request", () => {
     });
   });
 
+  test("adds provider refusal risk only when low-restriction routing is enabled", async () => {
+    stubFetch(ok());
+    await classifyRequest(input, config, "k");
+    expect(Object.keys(JSON.parse(String(calls[0].init.body)).questions)).not.toContain("provider_refusal_risk");
+
+    stubFetch(ok());
+    await classifyRequest(input, { ...config, lowRestriction: { ...config.lowRestriction, enabled: true } }, "k");
+    const question = JSON.parse(String(calls[1].init.body)).questions.provider_refusal_risk;
+    expect(question.type).toBe("score");
+    expect(question.instructions).toContain("explicit sexual or NSFW");
+  });
+
   test("conversation excerpt is capped to the last 4000 chars", async () => {
     stubFetch(ok());
     await classifyRequest({ ...input, history: `${"a".repeat(100)}${"b".repeat(4000)}` }, config, "k");
@@ -114,6 +127,18 @@ describe("classifyRequest parsing", () => {
   test("deepReasoning falls back to noul_score", async () => {
     stubFetch(ok({ answers: { ...answers, needs_deep_reasoning: { noul_score: 0.3 } } }));
     expect((await classifyRequest(input, config, "k")).deepReasoning).toBe(0.3);
+  });
+
+  test("maps provider refusal risk and its confidence", async () => {
+    stubFetch(ok({ answers }));
+    expect(await classifyRequest(input, { ...config, lowRestriction: { ...config.lowRestriction, enabled: true } }, "k"))
+      .toMatchObject({ providerRefusalRisk: 2.4, providerRefusalRiskConfidence: 0.8 });
+  });
+
+  test("provider refusal risk defaults to zero when omitted or malformed", async () => {
+    stubFetch(ok({ answers: { ...answers, provider_refusal_risk: { score: "high", confidence: null } } }));
+    expect(await classifyRequest(input, { ...config, lowRestriction: { ...config.lowRestriction, enabled: true } }, "k"))
+      .toMatchObject({ providerRefusalRisk: 0, providerRefusalRiskConfidence: 0 });
   });
 
   test("missing answers default to chat with neutral scores and no usage", async () => {

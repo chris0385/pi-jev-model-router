@@ -65,6 +65,8 @@ function analysis(overrides: Partial<RouteAnalysis> = {}): RouteAnalysis {
     budgetIntensity: 1,
     budgetIntensityConfidence: 0.9,
     deepReasoning: 0.5,
+    providerRefusalRisk: 0,
+    providerRefusalRiskConfidence: 0,
     latencyMs: 1,
     ...overrides,
   };
@@ -283,6 +285,85 @@ describe("decide: availability fallback", () => {
     expect(d.model).toBe(foreign);
     expect(d.target.provider).toBe(P);
     expect(d.tier).toBe("premium");
+  });
+});
+
+describe("decide: low-restriction profile", () => {
+  const low = model("low-standard");
+  const lowHigh = model("low-high");
+  const lowConfig = (onUnavailable: "normal" | "block" = "block"): JevRouterConfig =>
+    config({
+      lowRestriction: {
+        enabled: true,
+        threshold: 2,
+        minConfidence: 0.5,
+        onUnavailable,
+        routes: {
+          quick: [],
+          standard: [{ provider: P, model: "low-standard" }],
+          high: [{ provider: P, model: "low-high" }],
+          premium: [],
+          xpremium: [],
+        },
+        kindModels: {
+          chat: [{ provider: P, model: "low-chat", minTier: "quick" }],
+        },
+      },
+    });
+
+  test("routes only through the low-restriction chains at or above threshold with enough confidence", () => {
+    const lowChat = model("low-chat");
+    const d = decide(
+      analysis({ providerRefusalRisk: 2.4, providerRefusalRiskConfidence: 0.8 }),
+      lowConfig(),
+      options({ models: [...ALL, low, lowHigh, lowChat] }),
+    );
+    expect(d?.routingProfile).toBe("low-restriction");
+    expect(d?.model).toBe(lowChat);
+  });
+
+  test("confidence below the minimum returns to the normal profile", () => {
+    const d = decide(
+      analysis({ providerRefusalRisk: 2.8, providerRefusalRiskConfidence: 0.49 }),
+      lowConfig(),
+      options({ models: [...ALL, low] }),
+    );
+    expect(d?.routingProfile).toBe("normal");
+    expect(d?.model).not.toBe(low);
+  });
+
+  test("normal fallback is explicit and never leaks normal routes in block mode", () => {
+    const blocked = decide(
+      analysis({ providerRefusalRisk: 2.5, providerRefusalRiskConfidence: 0.8 }),
+      lowConfig("block"),
+      options({ models: ALL }),
+    );
+    expect(blocked).toBeUndefined();
+
+    const fallback = decide(
+      analysis({ providerRefusalRisk: 2.5, providerRefusalRiskConfidence: 0.8 }),
+      lowConfig("normal"),
+      options({ models: ALL }),
+    );
+    expect(fallback?.routingProfile).toBe("normal");
+    expect(fallback?.model?.id).toBe("model-s1");
+    expect(fallback?.notes).toContain("low-restriction profile unavailable → normal fallback");
+  });
+
+  test("cache stickiness is incompatible with a normal model during a low-restriction turn", () => {
+    const lowChat = model("low-chat");
+    const d = decide(
+      analysis({ providerRefusalRisk: 2.5, providerRefusalRiskConfidence: 0.8 }),
+      lowConfig(),
+      options({
+        models: [...ALL, lowChat],
+        contextTokens: 1_000_000,
+        current: { index: 1, model: s1 },
+      }),
+    );
+    expect(d?.routingProfile).toBe("low-restriction");
+    expect(d?.model).toBe(lowChat);
+    expect(d?.profileCompatible).toBe(true);
   });
 });
 

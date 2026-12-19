@@ -142,6 +142,24 @@ export interface FreePoolConfig {
   pool: RouteChain;
 }
 
+export type LowRestrictionUnavailable = "normal" | "block";
+
+/**
+ * Opt-in profile for prompts that an ordinary hosted model is likely to refuse.
+ * It has separate route and kind chains and no built-in model entries.
+ */
+export interface LowRestrictionConfig {
+  enabled: boolean;
+  /** Risk score at or above this value activates the profile. */
+  threshold: number;
+  /** Minimum Jev confidence required to activate the profile. */
+  minConfidence: number;
+  /** Whether a missing profile candidate falls back normally or blocks submission. */
+  onUnavailable: LowRestrictionUnavailable;
+  routes: Record<Tier, RouteChain>;
+  kindModels: Record<string, RouteChain>;
+}
+
 export interface RankingConfig {
   scoresFile: string;
   /** Inclusive score floors per tier; below `standard` is quick. */
@@ -231,6 +249,8 @@ export interface JevRouterConfig {
   quota: { "openai-codex"?: CodexQuotaConfig; zai?: ZaiQuotaConfig };
   recovery: { enabled: boolean; parkMs: number };
   rateLimit: RateLimitConfig;
+  /** Opt-in separate routing profile for provider-refusal-prone prompts. */
+  lowRestriction: LowRestrictionConfig;
   /**
    * Config values rejected at load time, reported once at session start.
    * Output only: a rejected value never loosens a limit, so a typo can not
@@ -388,6 +408,14 @@ export const DEFAULT_CONFIG: JevRouterConfig = {
   quota: {},
   recovery: { enabled: false, parkMs: 3600000 },
   rateLimit: { enabled: true, parkMs: 86_400_000 },
+  lowRestriction: {
+    enabled: false,
+    threshold: 2,
+    minConfidence: 0.5,
+    onUnavailable: "block",
+    routes: { quick: [], standard: [], high: [], premium: [], xpremium: [] },
+    kindModels: {},
+  },
   confirm: {
     tiers: ["xpremium"],
     timeoutMs: 10000,
@@ -572,6 +600,41 @@ function merge(base: JevRouterConfig, patch: unknown): JevRouterConfig {
         : base.free.policy,
     pool: freePool ?? base.free.pool,
   };
+  const lowPatch = asRecord(p.lowRestriction);
+  const lowBase = base.lowRestriction;
+  const lowRoutes = { ...lowBase.routes };
+  const lowRawRoutes = asRecord(lowPatch.routes);
+  for (const tier of TIERS) {
+    const raw = lowRawRoutes[tier];
+    const chain = Array.isArray(raw) && raw.length === 0 ? [] : normalizeChain(raw);
+    if (chain) lowRoutes[tier] = chain;
+  }
+  const lowKindModels = { ...lowBase.kindModels };
+  for (const [kind, value] of Object.entries(asRecord(lowPatch.kindModels))) {
+    const chain = Array.isArray(value) && value.length === 0 ? [] : normalizeChain(value);
+    if (chain) lowKindModels[kind] = chain;
+  }
+  const threshold =
+    typeof lowPatch.threshold === "number" && Number.isFinite(lowPatch.threshold) &&
+    lowPatch.threshold >= 0 && lowPatch.threshold <= 3
+      ? lowPatch.threshold
+      : lowBase.threshold;
+  const minConfidence =
+    typeof lowPatch.minConfidence === "number" && Number.isFinite(lowPatch.minConfidence) &&
+    lowPatch.minConfidence >= 0 && lowPatch.minConfidence <= 1
+      ? lowPatch.minConfidence
+      : lowBase.minConfidence;
+  const lowRestriction: LowRestrictionConfig = {
+    enabled: typeof lowPatch.enabled === "boolean" ? lowPatch.enabled : lowBase.enabled,
+    threshold,
+    minConfidence,
+    onUnavailable:
+      lowPatch.onUnavailable === "normal" || lowPatch.onUnavailable === "block"
+        ? lowPatch.onUnavailable
+        : lowBase.onUnavailable,
+    routes: lowRoutes,
+    kindModels: lowKindModels,
+  };
   const rankingPatch = asRecord(p.ranking);
   let cutoffs = { ...base.ranking.cutoffs };
   for (const [key, value] of Object.entries(asRecord(rankingPatch.cutoffs))) {
@@ -659,6 +722,7 @@ function merge(base: JevRouterConfig, patch: unknown): JevRouterConfig {
     quota,
     recovery,
     rateLimit,
+    lowRestriction,
     budget: { ...base.budget, ...asRecord(p.budget) } as BudgetConfig,
     cache: { ...base.cache, ...asRecord(p.cache) } as CacheConfig,
     kindMinimumTier: {
