@@ -51,6 +51,8 @@ import {
 } from "./router";
 
 interface Runtime {
+  /** This session's ExtensionAPI; kept per instance so multi-session hosts don't cross wires. */
+  api?: ExtensionAPI;
   config: JevRouterConfig;
   ledger: Ledger;
   models: AvailableModel[];
@@ -96,6 +98,7 @@ interface DecisionEntry {
 
 function appendEntry(data: DecisionEntry, runtime: Runtime): void {
   // `appendEntry` is optional across pi builds and forks.
+  const api = runtime.api;
   if (!api || typeof api.appendEntry !== "function") return;
   const signature = `${data.action}|${data.skipReason ?? ""}|${data.model}|${data.reason}|${data.notes.join("|")}`;
   if (runtime.lastEntrySignature === signature) return;
@@ -659,7 +662,7 @@ async function applyDecision(
   headline = `Jev → ${decision.tier} (${decisionModelKey(decision)})`;
   detail = `${decision.reason}${decision.notes.length ? ` · ${decision.notes.join(" · ")}` : ""}`;
   const previous = currentModelKey(ctx);
-  const ok = await switchModel(model);
+  const ok = await switchModel(runtime, model);
   if (!ok) {
     appendDecisionEntry(analysis, decision, "skipped", runtime);
     return { action: "skipped", message: `${headline} — no auth configured for provider`, blocked: submissionBlocked(ctx, runtime, decision.notes) };
@@ -667,7 +670,7 @@ async function applyDecision(
 
   if (previous && previous !== `${model.provider}/${model.id}`) runtime.previousModelKey = previous;
   if (decision.target.thinkingLevel) {
-    setThinking(decision.target.thinkingLevel);
+    setThinking(runtime, decision.target.thinkingLevel);
   }
 
   runtime.appliedTierIndex = decision.tierIndex;
@@ -679,11 +682,8 @@ async function applyDecision(
   return { action: guard?.rerouted ? "rerouted" : "switched", message: `${headline}` };
 }
 
-// The ExtensionAPI instance for the running session, captured at load time.
-// Only used for session-level model/thinking changes.
-let api: ExtensionAPI | undefined;
-
-async function switchModel(model: unknown): Promise<boolean> {
+async function switchModel(runtime: Runtime, model: unknown): Promise<boolean> {
+  const api = runtime.api;
   if (!api || typeof api.setModel !== "function") return false;
   try {
     return await api.setModel(model as never);
@@ -692,7 +692,8 @@ async function switchModel(model: unknown): Promise<boolean> {
   }
 }
 
-function setThinking(level: string): void {
+function setThinking(runtime: Runtime, level: string): void {
+  const api = runtime.api;
   if (!api || typeof api.setThinkingLevel !== "function") return;
   try {
     api.setThinkingLevel(level as never);
@@ -717,9 +718,8 @@ function formatAnalysis(analysis: RouteAnalysis): string {
 }
 
 export default async function jevRouterExtension(pi: ExtensionAPI): Promise<void> {
-  api = pi;
-
   const runtime: Runtime = {
+    api: pi,
     config: loadConfig(),
     ledger: loadLedger(loadConfig().stateFile),
     models: [],
@@ -957,8 +957,8 @@ export default async function jevRouterExtension(pi: ExtensionAPI): Promise<void
    const model = ctx.modelRegistry?.find?.(pick.model.provider, pick.model.id);
    if (!model || !eligibleTarget(pick.target, pick.model, eligibilityFor(runtime)) || ctx.signal?.aborted) return;
    state.attempted.add(`${pick.model.provider}/${pick.model.id}`);
-   if (!(await switchModel(model))) return;
-   if (pick.target.thinkingLevel) setThinking(pick.target.thinkingLevel);
+   if (!(await switchModel(runtime, model))) return;
+   if (pick.target.thinkingLevel) setThinking(runtime, pick.target.thinkingLevel);
    runtime.lastDecision = decision;
    runtime.appliedTierIndex = decision.tierIndex;
    appendDecisionEntry(state.analysis, decision, "rerouted", runtime);
@@ -1118,7 +1118,7 @@ export default async function jevRouterExtension(pi: ExtensionAPI): Promise<void
             notify(ctx, `cannot revert: model is quota-ineligible\n${notes.join("\n")}`, "warning");
             return;
           }
-          await switchModel(model);
+          await switchModel(runtime, model);
           notify(ctx, `reverted to ${runtime.previousModelKey}`, "info");
           return;
         }

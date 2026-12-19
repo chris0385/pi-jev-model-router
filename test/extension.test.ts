@@ -71,6 +71,7 @@ async function load(options: { minimal?: boolean; answer?: string | undefined; s
   const commands = new Map<string, Command>();
   const setModel: unknown[] = [];
   const thinking: unknown[] = [];
+  const entries: Array<{ customType: string; data: unknown }> = [];
   const dialogs: Array<{ title: string; placeholder?: string; opts?: unknown; options?: string[] }> = [];
   let answer = options.answer;
   const selectAnswer = options.select;
@@ -79,7 +80,7 @@ async function load(options: { minimal?: boolean; answer?: string | undefined; s
     Object.assign(fake, {
       registerCommand: (name: string, command: Command) => commands.set(name, command),
       registerTool: () => {},
-      appendEntry: () => {},
+      appendEntry: (customType: string, data: unknown) => entries.push({ customType, data }),
       setModel: async (model: unknown) => (setModel.push(model), true),
       setThinkingLevel: (level: unknown) => thinking.push(level),
     });
@@ -122,7 +123,7 @@ async function load(options: { minimal?: boolean; answer?: string | undefined; s
     await emit("agent_end", {});
     return emit("agent_before_settle", { entries: failure.entries, context: failure.context, outcome: "error" });
   };
-  return { input, command, emit, settle, notes, statuses, setModel, thinking, dialogs, setAnswer: (v: string | undefined) => { answer = v } };
+  return { input, command, emit, settle, notes, statuses, setModel, thinking, entries, dialogs, setAnswer: (v: string | undefined) => { answer = v } };
 }
 
 beforeEach(() => {
@@ -476,6 +477,21 @@ describe("pi extension", () => {
     expect(fetchCalls).toHaveLength(1);
     expect(setModel).toEqual([models[1]]);
     expect(thinking).toEqual(["low"]);
+  });
+
+  test("each session instance uses its own switch and entry API in a multi-session host", async () => {
+    stubFetch(() => Response.json(jevAnswers("implement", 1)));
+    const first = await load();
+    const second = await load();
+
+    await first.input("add a retry to the upload client");
+
+    expect(first.setModel).toEqual([models[1]]);
+    expect(first.thinking).toEqual(["low"]);
+    expect(first.entries.map((entry) => entry.customType)).toEqual(["jev-router-decision"]);
+    expect(second.setModel).toEqual([]);
+    expect(second.thinking).toEqual([]);
+    expect(second.entries).toEqual([]);
   });
 
   test("keeps the current model when Jev picks the model already in use", async () => {
