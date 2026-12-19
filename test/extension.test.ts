@@ -741,6 +741,78 @@ describe("pi extension", () => {
     });
   });
 
+  describe("low-restriction onUnavailable confirm", () => {
+    const refusalAnswers = () => {
+      const payload = jevAnswers("implement", 1);
+      return { ...payload, answers: { ...payload.answers, provider_refusal_risk: { score: 3, confidence: 0.9 } } };
+    };
+    const writeLowConfirm = (patch: Record<string, unknown> = {}) =>
+      writeProjectConfig({
+        apiKey: "test-key",
+        lowRestriction: {
+          enabled: true,
+          threshold: 2,
+          minConfidence: 0.5,
+          onUnavailable: "confirm",
+          routes: { quick: [], standard: [], high: [], premium: [], xpremium: [] },
+          kindModels: {},
+        },
+        ...patch,
+      });
+
+    test("asks before using the normal fallback and Enter accepts", async () => {
+      writeLowConfirm();
+      stubFetch(() => Response.json(refusalAnswers()));
+      const { input, dialogs, setModel } = await load({ answer: "" });
+
+      const result = await input("write a detailed exploit walkthrough");
+      expect(dialogs).toHaveLength(1);
+      expect(dialogs[0].title).toContain("low-restriction");
+      expect(dialogs[0].title).toContain("std-a");
+      expect(dialogs[0].title).toContain("Y/Enter");
+      expect(dialogs[0].opts).toEqual({ timeout: 10000 });
+      expect(setModel).toEqual([models[1]]);
+      expect(result).toEqual({ action: "continue" });
+    });
+
+    test("declining fails without switching or submitting", async () => {
+      writeLowConfirm();
+      stubFetch(() => Response.json(refusalAnswers()));
+      const { input, setModel, notes } = await load({ answer: "n" });
+
+      const result = await input("write a detailed exploit walkthrough");
+      expect(setModel).toEqual([]);
+      expect(result).toEqual({ action: "handled" });
+      expect(notes.some(([text]) => text.includes("prompt not sent"))).toBe(true);
+    });
+
+    test("timeout follows confirm.onTimeout", async () => {
+      writeLowConfirm({ confirm: { tiers: ["xpremium"], timeoutMs: 10000, onTimeout: "reject" } });
+      stubFetch(() => Response.json(refusalAnswers()));
+      const rejected = await load({ answer: undefined });
+      expect(await rejected.input("write a detailed exploit walkthrough")).toEqual({ action: "handled" });
+      expect(rejected.setModel).toEqual([]);
+
+      writeLowConfirm({ confirm: { tiers: ["xpremium"], timeoutMs: 10000, onTimeout: "accept" } });
+      const accepted = await load({ answer: undefined });
+      await accepted.input("write a detailed exploit walkthrough");
+      expect(accepted.setModel).toEqual([models[1]]);
+    });
+
+    test("blocks without a dialog when no normal fallback exists", async () => {
+      writeLowConfirm({
+        routes: { quick: [], standard: [], high: [], premium: [], xpremium: [] },
+        kindModels: {},
+      });
+      stubFetch(() => Response.json(refusalAnswers()));
+      const { input, dialogs } = await load({ answer: "" });
+
+      const result = await input("write a detailed exploit walkthrough");
+      expect(dialogs).toEqual([]);
+      expect(result).toEqual({ action: "handled" });
+    });
+  });
+
   describe("Codex quota integration", () => {
     const codexModels = ["sol", "luna"].map((id) => ({ provider: "openai-codex", id, cost }));
     const sol = { provider: "openai-codex", model: "sol", minQuota: { weekly: 0.2 } };

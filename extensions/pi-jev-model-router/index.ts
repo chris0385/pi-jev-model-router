@@ -415,7 +415,9 @@ const BLOCK_QUOTA = "current model is quota-ineligible. Choose another model or 
 
 /** A failed or declined switch must not submit on an ineligible current model. */
 function submissionBlocked(ctx: ExtensionContext, runtime: Runtime, notes: string[]): boolean {
-  if (notes.some((note) => note.includes("low-restriction profile unavailable (onUnavailable=block)"))) {
+  if (notes.some((note) =>
+    note.includes("low-restriction profile unavailable (onUnavailable=block)") ||
+    note.includes("low-restriction profile unavailable (onUnavailable=confirm): no eligible normal fallback"))) {
     notify(ctx, "jev-router: prompt not sent; no eligible low-restriction model is available.", "warning");
     return true;
   }
@@ -584,6 +586,38 @@ async function applyDecision(
     : `${decision.target.provider}/${decision.target.model}`;
   let headline = `Jev → ${decision.tier} (${target})`;
   let detail = `${decision.reason}${decision.notes.length ? ` · ${decision.notes.join(" · ")}` : ""}`;
+
+  // Low-restriction failure with `onUnavailable=confirm`: ask once before using
+  // the ordinary profile. A dismiss, decline, or missing dialog fails closed.
+  if (decision.profileConfirmation) {
+    let accepted = false;
+    if (options.allowPrompt !== false && typeof ctx.ui?.input === "function") {
+      const { confirm } = runtime.config;
+      try {
+        const answer = await ctx.ui.input(
+          `Jev low-restriction unavailable → normal (${decisionModelKey(decision)})\n${decision.reason}\nY/Enter route normal · N fail`,
+          undefined,
+          confirm.timeoutMs > 0 ? { timeout: confirm.timeoutMs } : undefined,
+        );
+        accepted = answer === undefined
+          ? confirm.onTimeout === "accept"
+          : /^(y|yes)?$/i.test(answer.trim());
+      } catch {
+        accepted = false;
+      }
+    } else {
+      decision.notes.push("low-restriction normal fallback confirmation unavailable");
+    }
+    if (!accepted) {
+      decision.notes.push("low-restriction normal fallback declined");
+      notify(ctx, "jev-router: prompt not sent; low-restriction normal fallback was not confirmed.", "warning");
+      appendDecisionEntry(analysis, decision, "skipped", runtime);
+      return { action: "skipped", message: "low-restriction fallback not confirmed", blocked: true };
+    }
+    decision.notes.push("user approved normal fallback");
+    decision.profileConfirmation = false;
+  }
+
   const currentKey = currentModelKey(ctx);
   const targetKey = decision.model ? `${decision.model.provider}/${decision.model.id}` : undefined;
   const keepCurrent =

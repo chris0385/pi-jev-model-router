@@ -142,7 +142,7 @@ export interface FreePoolConfig {
   pool: RouteChain;
 }
 
-export type LowRestrictionUnavailable = "normal" | "block";
+export type LowRestrictionUnavailable = "normal" | "block" | "confirm";
 
 /**
  * Opt-in profile for prompts that an ordinary hosted model is likely to refuse.
@@ -154,7 +154,10 @@ export interface LowRestrictionConfig {
   threshold: number;
   /** Minimum Jev confidence required to activate the profile. */
   minConfidence: number;
-  /** Whether a missing profile candidate falls back normally or blocks submission. */
+  /**
+   * What to do when no eligible low-restriction candidate exists: fall back to
+   * normal routes, block submission, or ask before using the normal fallback.
+   */
   onUnavailable: LowRestrictionUnavailable;
   routes: Record<Tier, RouteChain>;
   kindModels: Record<string, RouteChain>;
@@ -629,7 +632,9 @@ function merge(base: JevRouterConfig, patch: unknown): JevRouterConfig {
     threshold,
     minConfidence,
     onUnavailable:
-      lowPatch.onUnavailable === "normal" || lowPatch.onUnavailable === "block"
+      lowPatch.onUnavailable === "normal" ||
+      lowPatch.onUnavailable === "block" ||
+      lowPatch.onUnavailable === "confirm"
         ? lowPatch.onUnavailable
         : lowBase.onUnavailable,
     routes: lowRoutes,

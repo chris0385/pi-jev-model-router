@@ -167,8 +167,11 @@ whether the request is permissible or safe.
 
 The profile is disabled and has no built-in model entries. `onUnavailable:
 "block"` prevents submission if no eligible profile model exists;
-`onUnavailable: "normal"` explicitly falls back to ordinary routes. Existing
-budget, quota, cache, ceiling, deadline, and recovery rules still apply.
+`onUnavailable: "normal"` explicitly falls back to ordinary routes; and
+`onUnavailable: "confirm"` asks before using that normal fallback (`Y`/Enter
+routes normal, `N` blocks submission). The prompt reuses `confirm.timeoutMs` and
+`confirm.onTimeout`, and a missing dialog fails closed. Existing budget, quota,
+cache, ceiling, deadline, and recovery rules still apply.
 
 ### Two axes of routing
 

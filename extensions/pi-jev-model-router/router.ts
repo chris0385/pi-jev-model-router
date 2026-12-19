@@ -90,6 +90,8 @@ export interface Decision {
   routingProfile: "normal" | "low-restriction";
   /** True when the active model is compatible with the selected profile. */
   profileCompatible?: boolean;
+  /** True when a low-restriction normal fallback needs user confirmation first. */
+  profileConfirmation?: boolean;
   target: RouteTarget;
   model?: AvailableModel;
   tierIndex: number;
@@ -419,6 +421,7 @@ export function decide(
     : [];
 
   let routingProfile: "normal" | "low-restriction" = lowProfile ? "low-restriction" : "normal";
+  let profileConfirmation = false;
   let chains: Array<{ targets: RouteTarget[]; source: number | "kind" | "pool" }>;
   if (lowProfile) {
     const kindChain = kindCandidatesFrom(config, config.lowRestriction.kindModels, analysis.kind, index);
@@ -459,11 +462,17 @@ export function decide(
   }
 
   if (!available && lowProfile) {
-    if (config.lowRestriction.onUnavailable === "block") {
+    const policy = config.lowRestriction.onUnavailable;
+    if (policy === "block") {
       notes.push("low-restriction profile unavailable (onUnavailable=block): no eligible low-restriction model");
       return undefined;
     }
-    notes.push("low-restriction profile unavailable → normal fallback");
+    if (policy === "confirm") {
+      profileConfirmation = true;
+      notes.push("low-restriction profile unavailable (onUnavailable=confirm): normal fallback requires confirmation");
+    } else {
+      notes.push("low-restriction profile unavailable → normal fallback");
+    }
     routingProfile = "normal";
     const kindChain = kindCandidates(config, analysis.kind, index);
     chains = [
@@ -484,6 +493,9 @@ export function decide(
         source = chain.source;
         break;
       }
+    }
+    if (!available && profileConfirmation) {
+      notes.push("low-restriction profile unavailable (onUnavailable=confirm): no eligible normal fallback");
     }
   }
   if (!available) return undefined;
@@ -555,6 +567,7 @@ export function decide(
         tier: TIERS[currentIndex],
         routingProfile,
         profileCompatible,
+        profileConfirmation: profileConfirmation || undefined,
         target: currentTarget!,
         model: currentModel,
         tierIndex: currentIndex,
@@ -587,6 +600,7 @@ export function decide(
     profileCompatible: routingProfile !== "low-restriction"
       ? true
       : lowRestrictionCompatible(config, available.model),
+    profileConfirmation: profileConfirmation || undefined,
     target: available.target,
     model: available.model,
     tierIndex: index,

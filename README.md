@@ -585,8 +585,12 @@ inherit normal routes or the free pool.
 
 Set `onUnavailable` to `block` to keep the prompt from being sent when no eligible
 low-restriction candidate exists. Set it to `normal` to explicitly warn and use
-the normal routing chains instead. Budget, tier ceilings, deadlines, quota,
-rate-limit parking, cache guards, and confirmations still apply.
+the normal routing chains instead. Set it to `confirm` to ask before using the
+normal fallback: `Y` or Enter routes through the normal chains, while `N` blocks
+submission. The prompt reuses `confirm.timeoutMs` and `confirm.onTimeout`; a
+dismiss, declined answer, or missing dialog fails closed instead of silently
+using the normal profile. Budget, tier ceilings, deadlines, quota, rate-limit
+parking, cache guards, and confirmations still apply.
 
 The judgment considers likely policy refusals such as explicit NSFW material,
 exploit or malware development, weapons or physical harm, illegal activity,

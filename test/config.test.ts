@@ -187,6 +187,11 @@ describe("loadConfig", () => {
     });
   });
 
+  test("low-restriction accepts confirm as an onUnavailable policy", () => {
+    writeProject({ lowRestriction: { enabled: true, onUnavailable: "confirm" } });
+    expect(loadConfig(cwd).lowRestriction.onUnavailable).toBe("confirm");
+  });
+
   test("low-restriction invalid values keep their previous valid settings", () => {
     writeGlobal({
       lowRestriction: {

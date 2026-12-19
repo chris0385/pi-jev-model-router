@@ -291,7 +291,7 @@ describe("decide: availability fallback", () => {
 describe("decide: low-restriction profile", () => {
   const low = model("low-standard");
   const lowHigh = model("low-high");
-  const lowConfig = (onUnavailable: "normal" | "block" = "block"): JevRouterConfig =>
+  const lowConfig = (onUnavailable: "normal" | "block" | "confirm" = "block"): JevRouterConfig =>
     config({
       lowRestriction: {
         enabled: true,
@@ -348,6 +348,25 @@ describe("decide: low-restriction profile", () => {
     expect(fallback?.routingProfile).toBe("normal");
     expect(fallback?.model?.id).toBe("model-s1");
     expect(fallback?.notes).toContain("low-restriction profile unavailable → normal fallback");
+  });
+
+  test("confirm policy returns the normal fallback marked for approval", () => {
+    const pending = decide(
+      analysis({ providerRefusalRisk: 2.5, providerRefusalRiskConfidence: 0.8 }),
+      lowConfig("confirm"),
+      options({ models: ALL }),
+    );
+    expect(pending?.routingProfile).toBe("normal");
+    expect(pending?.model?.id).toBe("model-s1");
+    expect(pending?.profileConfirmation).toBe(true);
+    expect(pending?.notes).toContain("low-restriction profile unavailable (onUnavailable=confirm): normal fallback requires confirmation");
+
+    const unavailable = decide(
+      analysis({ providerRefusalRisk: 2.5, providerRefusalRiskConfidence: 0.8 }),
+      lowConfig("confirm"),
+      options({ models: [] }),
+    );
+    expect(unavailable).toBeUndefined();
   });
 
   test("cache stickiness is incompatible with a normal model during a low-restriction turn", () => {
