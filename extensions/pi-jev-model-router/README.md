@@ -84,7 +84,7 @@ export TYPESAFE_API_KEY=...
 
 | Command | What it does |
 | --- | --- |
-| `/jev-router` | Status: mode, spend, routes, kind specialists, last decision, model parks |
+| `/jev-router` | Status: mode, spend, normal routes, low-restriction profile/routes, kind specialists, last decision, model parks |
 | `/jev-router on` / `off` | Enable/disable routing |
 | `/jev-router mode auto\|confirm\|notify` | `auto` switches silently; `confirm` asks each turn; `notify` only tells you |
 | `/jev-router budget daily 10` | Session-only daily cap (persist it in the config file) |

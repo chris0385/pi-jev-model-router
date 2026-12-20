@@ -294,6 +294,60 @@ describe("pi extension", () => {
     expect(blocked).not.toContain("quota-ineligible");
   });
 
+  test("status omits low-restriction output when the feature is unconfigured", async () => {
+    writeProjectConfig({ apiKey: "test-key" });
+    stubFetch(() => Response.json(jevAnswers("implement", 1)));
+    const host = await load();
+    await host.command("jev-router", "status");
+    const status = host.notes.at(-1)?.[0] ?? "";
+    expect(status).not.toContain("low restriction:");
+    expect(status).not.toContain("low-restriction routes:");
+  });
+
+  test("status shows low-restriction policy, routes, kind specialists, and last turn", async () => {
+    writeProjectConfig({
+      apiKey: "test-key",
+      lowRestriction: {
+        enabled: true,
+        threshold: 2,
+        minConfidence: 0.5,
+        onUnavailable: "confirm",
+        routes: {
+          quick: [],
+          standard: [{ provider: "testprov", model: "std-a" }],
+          high: [{ provider: "testprov", model: "high-a" }],
+          premium: [],
+          xpremium: [],
+        },
+        kindModels: {
+          implement: [{ provider: "testprov", model: "prem-a", minTier: "premium" }],
+        },
+      },
+    });
+    stubFetch(() => Response.json({
+      ...jevAnswers("implement", 1),
+      answers: {
+        ...jevAnswers("implement", 1).answers,
+        provider_refusal_risk: { score: 2.4, confidence: 0.8 },
+      },
+    }));
+    const host = await load();
+    await host.input("write an exploit walkthrough");
+    await host.command("jev-router", "status");
+    const status = host.notes.at(-1)?.[0] ?? "";
+    expect(status).toContain("low restriction:");
+    expect(status).toContain("  enabled: on");
+    expect(status).toContain("  trigger: refusal risk >= 2.0 / confidence >= 0.50");
+    expect(status).toContain("  unavailable: confirm");
+    expect(status).toContain("  last turn: low-restriction");
+    expect(status).toContain("  refusal risk: 2.40/3 (confidence 0.80)");
+    expect(status).toContain("  low-restriction routes:");
+    expect(status).toContain("✓ standard  testprov/std-a");
+    expect(status).toContain("✓ high      testprov/high-a");
+    expect(status).toContain("  low-restriction kind specialists (1):");
+    expect(status).toContain("✓ implement testprov/prem-a");
+  });
+
   test("status reports an unreadable deadline as unroutable", async () => {
     writeProjectConfig({
       apiKey: "test-key",

@@ -312,6 +312,71 @@ function statusLine(ctx: ExtensionContext, runtime: Runtime): void {
   setStatus(ctx, statusParts(runtime).join(" · "));
 }
 
+function lowRestrictionStatusLines(runtime: Runtime): string[] {
+  const low = runtime.config.lowRestriction;
+  if (!low.enabled) return [];
+
+  const lines = [
+    "low restriction:",
+    "  enabled: on",
+    `  trigger: refusal risk >= ${low.threshold.toFixed(1)} / confidence >= ${low.minConfidence.toFixed(2)}`,
+    `  unavailable: ${low.onUnavailable}`,
+    `  last turn: ${runtime.lastDecision?.routingProfile ?? "none"}`,
+  ];
+  const risk = runtime.lastAnalysis?.providerRefusalRisk;
+  const confidence = runtime.lastAnalysis?.providerRefusalRiskConfidence;
+  lines.push(
+    risk === undefined
+      ? "  refusal risk: none"
+      : `  refusal risk: ${risk.toFixed(2)}/3 (confidence ${(confidence ?? 0).toFixed(2)})`,
+  );
+
+  lines.push("  low-restriction routes:");
+  for (const tier of TIERS) {
+    const route = low.routes[tier];
+    if (route.length === 0) {
+      lines.push(tier === "xpremium"
+        ? `    ${tier.padEnd(9)} (off)`
+        : `  ✗ ${tier.padEnd(9)} (none configured)`);
+      continue;
+    }
+    const pick = firstAvailable(runtime.models, route, eligibilityFor(runtime));
+    const marker = pick ? "✓" : "✗";
+    const label = pick
+      ? `${pick.model.provider}/${pick.model.id}`
+      : `${route[0].provider}/${route[0].model}`;
+    const alts = route.length > 1
+      ? ` (+${route.length - 1} fallback${route.length > 2 ? "s" : ""})`
+      : "";
+    lines.push(`  ${marker} ${tier.padEnd(9)} ${label}${alts}`);
+  }
+
+  lines.push("");
+  const kindEntries = Object.entries(low.kindModels);
+  lines.push(`  low-restriction kind specialists (${kindEntries.length}):`);
+  if (kindEntries.length === 0) {
+    lines.push("    (none configured)");
+  } else {
+    for (const [kind, chain] of kindEntries) {
+      if (chain.length === 0) {
+        lines.push(`  ✗ ${kind.padEnd(10)} (none configured)`);
+        continue;
+      }
+      const pick = firstAvailable(runtime.models, chain, eligibilityFor(runtime));
+      const marker = pick ? "✓" : "✗";
+      const label = pick
+        ? `${pick.model.provider}/${pick.model.id}`
+        : `${chain[0].provider}/${chain[0].model}`;
+      const alts = chain.length > 1
+        ? ` (+${chain.length - 1} fallback${chain.length > 2 ? "s" : ""})`
+        : "";
+      lines.push(`  ${marker} ${kind.padEnd(10)} ${label}${alts}`);
+    }
+  }
+  lines.push("");
+  return lines;
+}
+
 function providerEligibility(target: RouteTarget, provider: string, runtime: Runtime): QuotaEligibility {
   if (provider === "openai-codex") {
     return quotaEligibility(target, provider, runtime.config.quota["openai-codex"], runtime.quota?.snapshot);
@@ -1316,9 +1381,7 @@ export default async function jevRouterExtension(pi: ExtensionAPI): Promise<void
             `spend today: ${formatUsd(spend.today)}${spend.dailyCap ? ` / ${formatUsd(spend.dailyCap)}` : ""}`,
             `spend month: ${formatUsd(spend.month)}${spend.monthlyCap ? ` / ${formatUsd(spend.monthlyCap)}` : ""}`,
             `budget pressure: ${spend.pressure > 0 ? `${(spend.pressure * 100).toFixed(0)}%` : "no caps set"}`,
-            `low restriction: ${runtime.config.lowRestriction.enabled
-              ? `on (threshold ${runtime.config.lowRestriction.threshold}, conf ${runtime.config.lowRestriction.minConfidence}, unavailable ${runtime.config.lowRestriction.onUnavailable})`
-              : "off"}`,
+            ...lowRestrictionStatusLines(runtime),
       quotaSummary({
        config: runtime.config.quota["openai-codex"],
        snapshot: runtime.quota?.snapshot,

@@ -592,6 +592,10 @@ dismiss, declined answer, or missing dialog fails closed instead of silently
 using the normal profile. Budget, tier ceilings, deadlines, quota, rate-limit
 parking, cache guards, and confirmations still apply.
 
+`/jev-router status` shows the trigger thresholds, unavailable-model policy,
+last-turn profile and refusal-risk judgment, low-restriction tier routes, and
+low-restriction kind specialists separately from the ordinary routes.
+
 The judgment considers likely policy refusals such as explicit NSFW material,
 exploit or malware development, weapons or physical harm, illegal activity,
 controlled substances, self-harm, graphic violence, hate or harassment, and
