@@ -173,6 +173,11 @@ routes normal, `N` blocks submission). The prompt reuses `confirm.timeoutMs` and
 `confirm.onTimeout`, and a missing dialog fails closed. Existing budget, quota,
 cache, ceiling, deadline, and recovery rules still apply.
 
+After a low-restriction model is selected, that profile stays pinned for the Pi
+session. Subsequent turns cannot fall back to normal routes and can only switch
+among configured low-restriction candidates. The pin is persisted in the
+session and restored when the session is resumed with `--session`.
+
 ### Two axes of routing
 
 1. **Tier** (`quick` → `standard` → `high` → `premium`, plus opt-in `xpremium`) is the *capability axis*. Each

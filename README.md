@@ -592,9 +592,18 @@ dismiss, declined answer, or missing dialog fails closed instead of silently
 using the normal profile. Budget, tier ceilings, deadlines, quota, rate-limit
 parking, cache guards, and confirmations still apply.
 
+Once a low-restriction model is successfully selected, the profile is pinned for
+the remainder of that session. Later prompts may switch only between configured
+low-restriction models, even if Jev scores a later prompt as ordinary or a
+low-restriction candidate is unavailable. The pin is stored in the Pi session,
+so it is restored when the same session is resumed with `--session`; starting a
+new session clears it. `/jev-router revert` cannot use this command to leave the
+pinned profile.
+
 `/jev-router status` shows the trigger thresholds, unavailable-model policy,
-last-turn profile and refusal-risk judgment, low-restriction tier routes, and
-low-restriction kind specialists separately from the ordinary routes.
+session pin state, last-turn profile and refusal-risk judgment, low-restriction
+tier routes, and low-restriction kind specialists separately from the ordinary
+routes.
 
 The judgment considers likely policy refusals such as explicit NSFW material,
 exploit or malware development, weapons or physical harm, illegal activity,

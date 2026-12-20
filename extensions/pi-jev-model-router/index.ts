@@ -44,6 +44,8 @@ import {
   firstAvailable,
   kindCandidates,
   kindCandidatesFrom,
+  lowRestrictionCompatible,
+  lowRestrictionTargetForModel,
   maxTierIndex,
   tierIndex,
   tierForModel,
@@ -58,6 +60,7 @@ interface Runtime {
   lastDecision?: Decision;
   lastAnalysis?: RouteAnalysis;
   lastPrompt?: string;
+  lowRestrictionPinned?: boolean;
   previousModelKey?: string;
   appliedTierIndex?: number;
   lastEntrySignature?: string;
@@ -108,6 +111,44 @@ function appendEntry(data: DecisionEntry, runtime: Runtime): void {
     api.appendEntry<DecisionEntry>("jev-router-decision", data);
   } catch {
     // Durable entries are a nice-to-have; never let them break routing.
+  }
+}
+
+function appendLowRestrictionPin(): void {
+  try {
+    api?.appendEntry?.("jev-router-session-profile", { profile: "low-restriction" });
+  } catch {
+    // The in-memory pin still protects the current process.
+  }
+}
+
+function restoredLowRestrictionPin(ctx: ExtensionContext): boolean {
+  try {
+    const manager = ctx.sessionManager as unknown as {
+      buildContextEntries?: () => unknown[];
+      getEntries?: () => unknown[];
+    };
+    const entries = [
+      ...(manager.getEntries?.() ?? []),
+      ...(manager.buildContextEntries?.() ?? []),
+    ];
+    return entries.some((entry) => {
+      const record = entry as {
+        type?: string;
+        customType?: string;
+        data?: { profile?: string; routingProfile?: string; action?: string };
+      };
+      if (record.customType === "jev-router-session-profile" || record.type === "jev-router-session-profile") {
+        return record.data?.profile === "low-restriction";
+      }
+      if (record.customType === "jev-router-decision" || record.type === "jev-router-decision") {
+        return record.data?.routingProfile === "low-restriction" &&
+          (record.data.action === "kept" || record.data.action === "switched" || record.data.action === "rerouted");
+      }
+      return false;
+    });
+  } catch {
+    return false;
   }
 }
 
@@ -319,6 +360,7 @@ function lowRestrictionStatusLines(runtime: Runtime): string[] {
   const lines = [
     "low restriction:",
     "  enabled: on",
+    `  session: ${runtime.lowRestrictionPinned ? "pinned" : "not pinned"}`,
     `  trigger: refusal risk >= ${low.threshold.toFixed(1)} / confidence >= ${low.minConfidence.toFixed(2)}`,
     `  unavailable: ${low.onUnavailable}`,
     `  last turn: ${runtime.lastDecision?.routingProfile ?? "none"}`,
@@ -370,7 +412,7 @@ function lowRestrictionStatusLines(runtime: Runtime): string[] {
       const alts = chain.length > 1
         ? ` (+${chain.length - 1} fallback${chain.length > 2 ? "s" : ""})`
         : "";
-      lines.push(`  ${marker} ${kind.padEnd(10)} ${label}${alts}`);
+      lines.push(`  ${marker} ${kind} ${label}${alts}`);
     }
   }
   lines.push("");
@@ -482,7 +524,8 @@ const BLOCK_QUOTA = "current model is quota-ineligible. Choose another model or 
 function submissionBlocked(ctx: ExtensionContext, runtime: Runtime, notes: string[]): boolean {
   if (notes.some((note) =>
     note.includes("low-restriction profile unavailable (onUnavailable=block)") ||
-    note.includes("low-restriction profile unavailable (onUnavailable=confirm): no eligible normal fallback"))) {
+    note.includes("low-restriction profile unavailable (onUnavailable=confirm): no eligible normal fallback") ||
+    note.includes("low-restriction profile pinned for this session: no eligible low-restriction model"))) {
     notify(ctx, "jev-router: prompt not sent; no eligible low-restriction model is available.", "warning");
     return true;
   }
@@ -532,6 +575,7 @@ async function analyse(
   const decision = decide(analysis, config, {
     models: runtime.models,
     spend,
+    lowRestrictionPinned: runtime.lowRestrictionPinned,
     contextTokens,
     eligibility: eligibilityFor(runtime),
     notes: runtime.routeNotes,
@@ -582,6 +626,7 @@ function profileSubmissionBlocked(decision: Decision): boolean {
  */
 async function guardTierSwitch(
   decision: Decision,
+  kind: string,
   ctx: ExtensionContext,
   runtime: Runtime,
   options: { allowPrompt?: boolean },
@@ -607,9 +652,12 @@ async function guardTierSwitch(
   const choice = answer.trim().toLowerCase();
   if (choice === "" || choice === "y" || choice === "yes") return { keep: false, rerouted: false };
   if (choice === "0") {
-    const servable = runtime.config.free.enabled
+    const servable = decision.routingProfile !== "low-restriction" && runtime.config.free.enabled
       ? firstAvailable(runtime.models, runtime.config.free.pool, eligibilityFor(runtime), decision.notes)
       : undefined;
+    if (decision.routingProfile === "low-restriction") {
+      decision.notes.push("free pool unavailable in the low-restriction profile");
+    }
     if (!servable) return { keep: true, rerouted: false };
     decision.model = servable.model;
     decision.target = servable.target;
@@ -626,7 +674,18 @@ async function guardTierSwitch(
       return { keep: true, rerouted: false };
     }
     const tier = TIERS[index];
-    const servable = firstAvailable(runtime.models, runtime.config.routes[tier], eligibilityFor(runtime), decision.notes);
+    const chain = decision.routingProfile === "low-restriction"
+      ? [
+          ...kindCandidatesFrom(
+            runtime.config,
+            runtime.config.lowRestriction.kindModels,
+            kind,
+            index,
+          ),
+          ...runtime.config.lowRestriction.routes[tier],
+        ]
+      : runtime.config.routes[tier];
+    const servable = firstAvailable(runtime.models, chain, eligibilityFor(runtime), decision.notes);
     if (servable) {
       decision.model = servable.model;
       decision.target = servable.target;
@@ -704,6 +763,10 @@ async function applyDecision(
     runtime.appliedTierIndex = decision.tierIndex;
     runtime.lastDecision = decision;
     runtime.lastAnalysis = analysis;
+    if (decision.routingProfile === "low-restriction" && !runtime.lowRestrictionPinned) {
+      runtime.lowRestrictionPinned = true;
+      appendLowRestrictionPin();
+    }
     setStatus(ctx, `${statusParts(runtime).join(" · ")} ✓`);
     appendDecisionEntry(analysis, decision, "kept", runtime);
     return { action: "kept", message: `${headline} — already active` };
@@ -722,7 +785,7 @@ async function applyDecision(
 
   // An expensive-tier approval gate, independent of `mode`. It runs before the
   // `confirm` select so a guarded tier asks once, not twice.
-  const guard = await guardTierSwitch(decision, ctx, runtime, options);
+  const guard = await guardTierSwitch(decision, analysis.kind, ctx, runtime, options);
   if (guard?.keep) {
     const blocked = profileSubmissionBlocked(decision) ||
       submissionBlocked(ctx, runtime, decision.notes);
@@ -747,7 +810,20 @@ async function applyDecision(
     // offered only when there is one. It was previously clamped to `quick`, which
     // rendered "Use quick" twice on an already-cheap turn.
     const cheaper = TIERS[decision.tierIndex - 1];
-    const servable = cheaper ? firstAvailable(runtime.models, runtime.config.routes[cheaper], eligibilityFor(runtime), decision.notes) : undefined;
+    const cheaperChain = cheaper
+      ? decision.routingProfile === "low-restriction"
+        ? [
+            ...kindCandidatesFrom(
+              runtime.config,
+              runtime.config.lowRestriction.kindModels,
+              analysis.kind,
+              tierIndex(cheaper),
+            ),
+            ...runtime.config.lowRestriction.routes[cheaper],
+          ]
+        : runtime.config.routes[cheaper]
+      : [];
+    const servable = cheaper ? firstAvailable(runtime.models, cheaperChain, eligibilityFor(runtime), decision.notes) : undefined;
     const options_ = [`Use ${decision.tier} — ${target}`];
     if (cheaper && servable) {
       options_.push(`Use ${cheaper} — ${servable.target.provider}/${servable.target.model}`);
@@ -811,6 +887,10 @@ async function applyDecision(
   runtime.appliedTierIndex = decision.tierIndex;
   runtime.lastDecision = decision;
   runtime.lastAnalysis = analysis;
+  if (decision.routingProfile === "low-restriction" && !runtime.lowRestrictionPinned) {
+    runtime.lowRestrictionPinned = true;
+    appendLowRestrictionPin();
+  }
   statusLine(ctx, runtime);
   notify(ctx, `${headline}\n${detail}`, "info");
   appendDecisionEntry(analysis, decision, guard?.rerouted ? "rerouted" : "switched", runtime);
@@ -946,6 +1026,8 @@ export default async function jevRouterExtension(pi: ExtensionAPI): Promise<void
     runtime.config = loadConfig(ctx.cwd);
     runtime.ledger = loadLedger(runtime.config.stateFile);
     runtime.models = toAvailable(ctx);
+    runtime.lowRestrictionPinned =
+      runtime.config.lowRestriction.enabled && restoredLowRestrictionPin(ctx);
   runtime.parking = new Parking(`${runtime.config.stateFile}.recovery.json`);
   runtime.recovery = undefined;
   runtime.handledFailureKey = undefined;
@@ -1286,8 +1368,19 @@ export default async function jevRouterExtension(pi: ExtensionAPI): Promise<void
             notify(ctx, `previous model not found: ${runtime.previousModelKey}`, "warning");
             return;
           }
+          if (runtime.lowRestrictionPinned && !lowRestrictionCompatible(runtime.config, model)) {
+            notify(ctx, "cannot revert out of the low-restriction session profile", "warning");
+            return;
+          }
           const notes: string[] = [];
-          if (!eligibleTarget(targetForModel(runtime.config, model), model, eligibilityFor(runtime), notes)) {
+          const target = runtime.lowRestrictionPinned
+            ? lowRestrictionTargetForModel(runtime.config, model)
+            : targetForModel(runtime.config, model);
+          if (!target) {
+            notify(ctx, `cannot revert: ${runtime.previousModelKey} is not in the low-restriction profile`, "warning");
+            return;
+          }
+          if (!eligibleTarget(target, model, eligibilityFor(runtime), notes)) {
             notify(ctx, `cannot revert: model is quota-ineligible\n${notes.join("\n")}`, "warning");
             return;
           }

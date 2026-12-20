@@ -202,6 +202,8 @@ export function tierForModel(modelKey: string | undefined, config: JevRouterConf
 export interface DecideOptions {
   models: readonly AvailableModel[];
   spend: SpendSnapshot;
+  /** Keep all remaining decisions in the low-restriction profile for this session. */
+  lowRestrictionPinned?: boolean;
   /** Tokens currently in context, used to price the cost of a cache miss. */
   contextTokens?: number;
   /** The model in use right now, so we never pay a cache miss for a marginal change. */
@@ -342,8 +344,10 @@ export function decide(
     lowConfidenceFallback = true;
   }
 
-  const lowProfile = usesLowRestrictionProfile(analysis, config);
+  const lowRestrictionPinned = options.lowRestrictionPinned === true && config.lowRestriction.enabled;
+  const lowProfile = lowRestrictionPinned || usesLowRestrictionProfile(analysis, config);
   if (
+    !lowRestrictionPinned &&
     config.lowRestriction.enabled &&
     (analysis.providerRefusalRisk ?? 0) >= config.lowRestriction.threshold &&
     (analysis.providerRefusalRiskConfidence ?? 0) < config.lowRestriction.minConfidence
@@ -352,6 +356,9 @@ export function decide(
       `low-restriction risk ${analysis.providerRefusalRisk?.toFixed(2) ?? "0.00"}/3 ` +
       `below confidence floor ${config.lowRestriction.minConfidence.toFixed(2)} → normal`,
     );
+  }
+  if (lowRestrictionPinned) {
+    notes.push("low-restriction profile pinned for this session");
   }
   if (
     lowProfile &&
@@ -460,8 +467,11 @@ export function decide(
       break;
     }
   }
-
   if (!available && lowProfile) {
+    if (lowRestrictionPinned) {
+      notes.push("low-restriction profile pinned for this session: no eligible low-restriction model");
+      return undefined;
+    }
     const policy = config.lowRestriction.onUnavailable;
     if (policy === "block") {
       notes.push("low-restriction profile unavailable (onUnavailable=block): no eligible low-restriction model");

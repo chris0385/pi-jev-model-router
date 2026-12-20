@@ -65,13 +65,15 @@ function stubFetch(respond: () => Response): void {
   }) as typeof fetch;
 }
 
-async function load(options: { minimal?: boolean; answer?: string | undefined; select?: string; current?: { provider: string; id: string }; models?: typeof models; token?: string } = {}) {
+async function load(options: { minimal?: boolean; answer?: string | undefined; select?: string; current?: { provider: string; id: string }; models?: typeof models; token?: string; sessionEntries?: unknown[] } = {}) {
   const availableModels = options.models ?? models;
   const handlers = new Map<string, Handler>();
   const commands = new Map<string, Command>();
   const setModel: unknown[] = [];
   const thinking: unknown[] = [];
   const dialogs: Array<{ title: string; placeholder?: string; opts?: unknown; options?: string[] }> = [];
+  const appendedEntries: Array<{ customType: string; data: unknown }> = [];
+  const sessionEntries = options.sessionEntries ?? [];
   let answer = options.answer;
   const selectAnswer = options.select;
   const fake: Record<string, unknown> = { on: (event: string, handler: Handler) => handlers.set(event, handler) };
@@ -79,7 +81,7 @@ async function load(options: { minimal?: boolean; answer?: string | undefined; s
     Object.assign(fake, {
       registerCommand: (name: string, command: Command) => commands.set(name, command),
       registerTool: () => {},
-      appendEntry: () => {},
+      appendEntry: (customType: string, data: unknown) => appendedEntries.push({ customType, data }),
       setModel: async (model: unknown) => (setModel.push(model), true),
       setThinkingLevel: (level: unknown) => thinking.push(level),
     });
@@ -108,7 +110,10 @@ async function load(options: { minimal?: boolean; answer?: string | undefined; s
         return answer;
       },
     },
-    sessionManager: { buildContextEntries: () => [] },
+    sessionManager: {
+      buildContextEntries: () => sessionEntries,
+      getEntries: () => sessionEntries,
+    },
     getContextUsage: () => ({ tokens: 0 }),
   };
   await handlers.get("session_start")!({}, ctx);
@@ -122,7 +127,7 @@ async function load(options: { minimal?: boolean; answer?: string | undefined; s
     await emit("agent_end", {});
     return emit("agent_before_settle", { entries: failure.entries, context: failure.context, outcome: "error" });
   };
-  return { input, command, emit, settle, notes, statuses, setModel, thinking, dialogs, setAnswer: (v: string | undefined) => { answer = v } };
+  return { input, command, emit, settle, notes, statuses, setModel, thinking, dialogs, appendedEntries, setAnswer: (v: string | undefined) => { answer = v } };
 }
 
 beforeEach(() => {
@@ -337,6 +342,7 @@ describe("pi extension", () => {
     const status = host.notes.at(-1)?.[0] ?? "";
     expect(status).toContain("low restriction:");
     expect(status).toContain("  enabled: on");
+    expect(status).toContain("  session: pinned");
     expect(status).toContain("  trigger: refusal risk >= 2.0 / confidence >= 0.50");
     expect(status).toContain("  unavailable: confirm");
     expect(status).toContain("  last turn: low-restriction");
@@ -346,6 +352,36 @@ describe("pi extension", () => {
     expect(status).toContain("✓ high      testprov/high-a");
     expect(status).toContain("  low-restriction kind specialists (1):");
     expect(status).toContain("✓ implement testprov/prem-a");
+  });
+
+  test("restores a low-restriction session pin from persisted entries", async () => {
+    writeProjectConfig({
+      apiKey: "test-key",
+      lowRestriction: {
+        enabled: true,
+        routes: {
+          quick: [],
+          standard: [{ provider: "testprov", model: "low-std" }],
+          high: [],
+          premium: [],
+          xpremium: [],
+        },
+      },
+    });
+    stubFetch(() => Response.json(jevAnswers("implement", 1)));
+    const lowModel = { provider: "testprov", id: "low-std", cost };
+    const host = await load({
+      models: [...models, lowModel],
+      sessionEntries: [{
+        type: "custom",
+        customType: "jev-router-session-profile",
+        data: { profile: "low-restriction" },
+      }],
+    });
+    await host.input("perform an ordinary implementation task");
+    expect(host.setModel).toEqual([lowModel]);
+    await host.command("jev-router", "status");
+    expect(host.notes.at(-1)?.[0]).toContain("  session: pinned");
   });
 
   test("status reports an unreadable deadline as unroutable", async () => {

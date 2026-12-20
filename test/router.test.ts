@@ -332,6 +332,30 @@ describe("decide: low-restriction profile", () => {
     expect(d?.model).not.toBe(low);
   });
 
+  test("a pinned session stays on low-restriction chains after a benign classification", () => {
+    const lowChat = model("low-chat");
+    const d = decide(
+      analysis({ providerRefusalRisk: 0, providerRefusalRiskConfidence: 1 }),
+      lowConfig("normal"),
+      options({
+        models: [...ALL, low, lowHigh, lowChat],
+        lowRestrictionPinned: true,
+      }),
+    );
+    expect(d?.routingProfile).toBe("low-restriction");
+    expect(d?.model).toBe(lowChat);
+    expect(d?.notes).toContain("low-restriction profile pinned for this session");
+  });
+
+  test("a pinned session never falls back to normal routes", () => {
+    const d = decide(
+      analysis({ providerRefusalRisk: 0, providerRefusalRiskConfidence: 1 }),
+      lowConfig("normal"),
+      options({ models: ALL, lowRestrictionPinned: true }),
+    );
+    expect(d).toBeUndefined();
+  });
+
   test("normal fallback is explicit and never leaks normal routes in block mode", () => {
     const blocked = decide(
       analysis({ providerRefusalRisk: 2.5, providerRefusalRiskConfidence: 0.8 }),
